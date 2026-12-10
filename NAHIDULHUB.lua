@@ -24,6 +24,7 @@ local TweenService      = game:GetService("TweenService")
 local HttpService       = game:GetService("HttpService")
 local UserInputService  = game:GetService("UserInputService")
 local VirtualUser       = game:GetService("VirtualUser")
+local VirtualInputManager = game:GetService("VirtualInputManager")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace         = game:GetService("Workspace")
 
@@ -38,9 +39,9 @@ local FILE   = FOLDER .. "/config.json"
 
 local Defaults = {
     -- Farm
-    AutoFarmLevel = false, AutoQuest = true, FastAttack = true,
+    AutoFarmLevel = false, AutoQuest = true, FastAttack = true, FarmNearest = false,
     AutoChest = false, AutoHaki = false,
-    Weapon = "Melee", FarmOffset = 8,
+    Weapon = "Melee", FarmOffset = 6,
     -- PvP
     AutoKillPlayer = false, KillRange = 500,
     AimLock = false, AimFOV = 250, AimSmooth = 25,
@@ -219,29 +220,79 @@ end
 -- 5A. COMBAT HELPERS
 ----------------------------------------------------------------------
 local Combat = {}
+local Status = { Farm = "idle", Tool = "none" } -- shown in Home > Information
 
+-- Equips the chosen weapon type. Falls back to ANY tool so you never
+-- stand there with empty hands.
 function Combat.Equip()
     local char, hum = Utils.Char(), Utils.Hum()
-    if not (char and hum) then return end
+    if not (char and hum) then return nil end
     local want = WeaponTips[HubSettings.Weapon] or HubSettings.Weapon
+
     for _, t in ipairs(char:GetChildren()) do
-        if t:IsA("Tool") and t.ToolTip == want then return end -- already equipped
+        if t:IsA("Tool") and t.ToolTip == want then Status.Tool = t.Name; return t end
     end
     for _, t in ipairs(LocalPlayer.Backpack:GetChildren()) do
-        if t:IsA("Tool") and t.ToolTip == want then hum:EquipTool(t); return end
+        if t:IsA("Tool") and t.ToolTip == want then
+            hum:EquipTool(t); Status.Tool = t.Name; return t
+        end
     end
+    -- Fallback: whatever is already held, else the first backpack tool
+    local held = char:FindFirstChildOfClass("Tool")
+    if held then Status.Tool = held.Name .. " (fallback)"; return held end
+    local first = LocalPlayer.Backpack:FindFirstChildOfClass("Tool")
+    if first then
+        hum:EquipTool(first); Status.Tool = first.Name .. " (fallback)"; return first
+    end
+    Status.Tool = "NO TOOL FOUND"
+    return nil
 end
 
-function Combat.Attack()
-    -- Generic click. TODO (optional): replace/add the game's attack
-    -- RemoteEvent here for faster hits.
+-- Best-effort call to the game's own attack remotes (names and arguments
+-- change between game updates - VERIFY). Silently does nothing if missing.
+function Combat.TryNetAttack(target)
+    pcall(function()
+        local modules = ReplicatedStorage:FindFirstChild("Modules")
+        local net = modules and modules:FindFirstChild("Net")
+        if not net then return end
+        local atk = net:FindFirstChild("RE/RegisterAttack")
+        local hit = net:FindFirstChild("RE/RegisterHit")
+        local part = target:FindFirstChild("Head") or Utils.ModelRoot(target)
+        if atk and hit and part then
+            atk:FireServer(0.4)
+            hit:FireServer(part, { { target, part } })
+        end
+    end)
+end
+
+-- Attack using several methods at once, because executors differ.
+function Combat.Attack(target)
+    -- Point the camera at the target so clicks land on it
+    local tRoot = target and Utils.ModelRoot(target)
+    if tRoot then
+        pcall(function() Camera.CFrame = CFrame.lookAt(Camera.CFrame.Position, tRoot.Position) end)
+    end
+
+    -- 1) Tool activation
+    local char = Utils.Char()
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if tool then pcall(function() tool:Activate() end) end
+
+    -- 2) Simulated mouse click at the screen centre
+    pcall(function()
+        local c = Camera.ViewportSize / 2
+        VirtualInputManager:SendMouseButtonEvent(c.X, c.Y, 0, true, game, 0)
+        VirtualInputManager:SendMouseButtonEvent(c.X, c.Y, 0, false, game, 0)
+    end)
+
+    -- 3) VirtualUser click
     pcall(function()
         VirtualUser:CaptureController()
         VirtualUser:ClickButton1(Vector2.new(851, 158))
     end)
-    local char = Utils.Char()
-    local tool = char and char:FindFirstChildOfClass("Tool")
-    if tool then pcall(function() tool:Activate() end) end
+
+    -- 4) Game remotes (best effort)
+    if target then Combat.TryNetAttack(target) end
 end
 
 function Combat.AttackInterval()
@@ -294,27 +345,42 @@ local function PlayerLevel()
     return lv and lv.Value or 1
 end
 
+local lastQuestTry = 0
+
 Starters.AutoFarmLevel = function()
     RunLoop("AutoFarmLevel", Combat.AttackInterval, function()
-        if HubSettings._Retreating then return end
-        local q = GetQuest(PlayerLevel())
+        if HubSettings._Retreating then Status.Farm = "retreating (low health)"; return end
+        local level = PlayerLevel()
+        local q = GetQuest(level)
 
-        -- Accept quest if none is active (VERIFY GUI path + remote args)
-        if HubSettings.AutoQuest then
+        -- Accept the quest every few seconds if none is showing.
+        -- VERIFY: GUI path (PlayerGui.Main.Quest) and remote args.
+        if HubSettings.AutoQuest and not HubSettings.FarmNearest and os.clock() - lastQuestTry > 4 then
+            lastQuestTry = os.clock()
             local pg = LocalPlayer:FindFirstChild("PlayerGui")
             local main = pg and pg:FindFirstChild("Main")
             local questGui = main and main:FindFirstChild("Quest")
             local commF = GetCommF()
-            if questGui and not questGui.Visible and commF then
-                commF:InvokeServer("StartQuest", q[3], q[4])
+            if commF and not (questGui and questGui.Visible) then
+                task.spawn(function()
+                    pcall(function() commF:InvokeServer("StartQuest", q[3], q[4]) end)
+                end)
             end
         end
 
-        local enemy = Combat.FindEnemy(q[5])
+        -- "Farm Nearest Mob" ignores the quest table and hits any enemy
+        local filter = (not HubSettings.FarmNearest) and q[5] or nil
+        local enemy = Combat.FindEnemy(filter)
         if enemy then
+            local eRoot = enemy:FindFirstChild("HumanoidRootPart")
             Combat.Equip()
-            Utils.Hover(enemy:FindFirstChild("HumanoidRootPart"), HubSettings.FarmOffset)
-            Combat.Attack()
+            Utils.Hover(eRoot, HubSettings.FarmOffset)
+            Combat.Attack(enemy)
+            local root = Utils.Root()
+            local dist = (root and eRoot) and math.floor((root.Position - eRoot.Position).Magnitude) or -1
+            Status.Farm = string.format("Lv %d | hitting %s (%d studs)", level, enemy.Name, dist)
+        else
+            Status.Farm = string.format("Lv %d | no enemy found%s", level, filter and (" named '" .. filter .. "'") or "")
         end
     end)
 end
@@ -385,7 +451,7 @@ Starters.AutoKillPlayer = function()
         if target then
             Combat.Equip()
             Utils.Hover(target:FindFirstChild("HumanoidRootPart"), HubSettings.FarmOffset)
-            Combat.Attack()
+            Combat.Attack(target)
         end
     end)
 end
@@ -451,7 +517,7 @@ local function SeaFightLoop(key, pattern)
         if monster then
             Combat.Equip()
             Utils.Hover(Utils.ModelRoot(monster), HubSettings.SeaOffset)
-            Combat.Attack()
+            Combat.Attack(monster)
         end
     end)
 end
@@ -992,7 +1058,8 @@ local function MakeControls(parent, scroller)
     function C.Info(getText)
         order += 1
         local l = New("TextLabel", {
-            Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 12,
+            Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
+            BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 12,
             TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = order,
         }, parent)
         Reg(function() l.TextColor3 = Theme.Text end)
@@ -1081,6 +1148,8 @@ do
     g.Info(function() return "Player: " .. string.sub(LocalPlayer.Name, 1, 3) .. "********" end)
     g.Info(function() return "Level: " .. tostring(PlayerLevel()) end)
     g.Info(function() return "Health: " .. math.floor(Utils.HealthPct()) .. "%" end)
+    g.Info(function() return "Farm: " .. Status.Farm end)
+    g.Info(function() return "Weapon: " .. Status.Tool end)
     g.Note("Tap the round NH button any time to open or close this menu. You can drag it anywhere.")
 
     local cfg = Home.Group("Config")
@@ -1112,9 +1181,17 @@ do
     local g = Farm.Group("Level Farm")
     g.Toggle("Auto Farm Level", "AutoFarmLevel")
     g.Toggle("Auto Accept Quest", "AutoQuest")
+    g.Toggle("Farm Nearest Mob (ignore quest table)", "FarmNearest")
     g.Toggle("Fast Attack", "FastAttack")
     g.Dropdown("Weapon", "Weapon", { "Melee", "Sword", "Fruit", "Gun" })
     g.Slider("Height Offset", "FarmOffset", 0, 30, " studs")
+    g.Button("Test Attack (nearest mob)", function()
+        local e = Combat.FindEnemy(nil)
+        if not e then Notify("No enemy found in Workspace.Enemies"); return end
+        Combat.Equip()
+        Notify("Weapon: " .. tostring(Status.Tool))
+        for _ = 1, 10 do Combat.Attack(e); task.wait(0.1) end
+    end)
 
     local x = Farm.Group("Extras")
     x.Toggle("Auto Chest", "AutoChest")
